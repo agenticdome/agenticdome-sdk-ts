@@ -32,7 +32,7 @@ the broker still verifies every binding and consumes the grant once.
 [![CI](https://github.com/agenticdome/agenticdome-sdk-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/agenticdome/agenticdome-sdk-ts/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
-> **Official TypeScript client for the AgenticDome action firewall, runtime guardrails, tool authorization, trust, A2A, and MCP APIs.**
+> **Official TypeScript client for the AgenticDome Action Firewall, runtime guardrails, tool authorization, trust, A2A, and MCP APIs.**
 
 [MCP Gateway Integration Guide](https://github.com/agenticdome/agenticdome-sdk-ts/blob/main/docs/mcp-integration.md) · [Issue tracker](https://github.com/agenticdome/agenticdome-sdk-ts/issues) · [Security policy](https://github.com/agenticdome/agenticdome-sdk-ts/blob/main/SECURITY.md)
 
@@ -53,11 +53,119 @@ It provides a typed API client for:
 - Microsoft Copilot / AI Foundry threat APIs
 - Runtime readiness, signed tool-provenance status, and behavioral summaries
 
+## Onboarding path and evidence
+
+The TypeScript SDK is one connection method for the Action Firewall. Use it
+when the Node process owns the tool-call boundary. Use the Gateway when MCP,
+API, GraphQL or A2A calls should be routed through a sidecar. A workload can
+use both, but SDK evidence and Gateway evidence are reviewed separately.
+
+Recommended Node setup:
+
+```bash
+npm i agenticdome-sdk
+export AGENTICDOME_API_BASE="<assigned-runtime-url>"
+export AGENTICDOME_TENANT_ID="<tenant-id>"
+export AGENTICDOME_API_KEY="<runtime-sdk-key-from-your-secret-manager>"
+npx agenticdome run -- node server.js
+```
+
+The npm package's `agenticdome` command provides `run` and `status`. To send
+signed startup reports to the portal, also run `agenticdome connect` once in the
+app folder with the Python CLI (`pip install agenticdome-python-sdk`). On
+Kubernetes, Lambda, Cloud Run or Azure, an approved workload federation rule can
+replace `AGENTICDOME_API_KEY`.
+
+Gateway setup for routed MCP, API, GraphQL or A2A calls uses its own checklist:
+
+```bash
+agenticdome login --scope gateway:deploy   # Python CLI
+agenticdome gateway up
+```
+
+Routes start in observe mode. A Gateway route needs its own retained forwarded
+request, Action Firewall decision and reviewed route-enforcement evidence before
+the portal labels that route protected, proven or enforcing. The built-in
+Gateway self-test proves the sidecar decision path, not every customer route.
+
+Automatic TypeScript coverage currently verifies the MCP client tool-call hook.
+Custom Node tool dispatch still needs an explicit SDK decision or Gateway route.
+Startup reports are attachment evidence. They show which hooks attached and
+which were skipped, unavailable or turned off. A retained runtime decision is still
+required before the portal labels the path protected, and a signed canary or
+equivalent proof is required before it labels the decision path proven. Route
+or sidecar evidence belongs to the Gateway checklist, not the SDK checklist.
+Zero-code setup covers supported automatic hooks and routed Gateway traffic; plain custom tool functions still need a reviewed decorator or Gateway route.
+Runtime API keys are the credential wherever federated workload identity is not configured; like federated identity, they are not route traffic, decision or enforcement evidence.
+
+For rollout review, keep a separate evidence handoff for each connection
+method. The SDK handoff includes the connected workload, federated identity or Runtime API key evidence,
+startup report, retained real runtime decisions, canary proof and exact-tool
+approval evidence. The Gateway handoff includes signed sidecar heartbeat,
+caller identity, route record, forwarded request, Gateway decision, self-test
+proof and exact-route approval evidence. Do not reuse one handoff to label the
+other path protected, proven or enforcing.
+
+Abi can explain the next evidence-backed step in the console checklist. It
+does not deploy a Gateway, edit customer code, change CI, enforce a tool or
+route, relax policy or bypass approval flows.
+
 This npm package includes the core TypeScript client and `AgenticDomeMCPGateway`, a fail-closed transport-neutral MCP host/gateway wrapper. The Python package additionally ships framework-specific adapters, the onboarding CLI, and its high-level MCP host/gateway firewall. `agenticdome-openclaw-security` is the separate native OpenClaw lifecycle plugin. Those packages share the same policy protocol but intentionally expose runtime-specific integration surfaces.
 
 For MCP, `AgenticDomeMCPGateway` wraps the application's injected stdio, HTTP or SSE forwarder and calls the assigned sidecar before and after forwarding. It does not open a proxy port, replace MCP OAuth or depend on `@modelcontextprotocol/sdk`. Each protected request must carry genuine tenant, actor, session, server, tool and purpose context, and all sensitive traffic must pass through that explicit boundary.
 
-Lifecycle evidence is enabled by default for the MCP gateway using the client's existing runtime URL, tenant ID and API key. Custom executable boundaries can use `client.lifecycle.run(context, execute, authorize)`, with a context from `client.lifecycle.createContext(...)`. Upgrade the assigned runtime alongside the SDK. Set `AGENTICDOME_EVIDENCE_ENABLED=false` to opt out. Explicit portal evidence credentials remain supported.
+### Start a Node workload with automatic MCP client hooks
+
+Install `agenticdome-sdk` in the workload project and configure its assigned
+runtime connection, then use the SDK's launcher from the workload folder. For a
+registered workload, the browser-approved login is the preferred credential
+setup; it avoids copying a Runtime API key into the shell.
+
+```bash
+npm i agenticdome-sdk
+agenticdome login
+agenticdome run -- node server.js
+agenticdome run -- npx tsx agent.ts
+agenticdome status
+```
+
+The launcher uses Node's `--import` support. An ESM entry point can instead
+load `import 'agenticdome-sdk/auto'` before calling tools. The native fixture
+covers `@modelcontextprotocol/sdk` 1.32.1 `Client.callTool` in CommonJS and ESM.
+Startup reports list unsupported versions and missing connections. Local status
+shows each worker's attachment report. The report describes the hook. Confirm
+a runtime decision on an actual tool call before relying on the integration or
+claiming the decision path is proven.
+
+The MCP client hook is on by default. To turn it off for the workload, add this
+table to `agenticdome.toml` in the workload folder.
+
+```toml
+[surfaces]
+tool_call = false
+```
+
+`AGENTICDOME_SURFACES` takes precedence when set. Include `tool_call` to enable
+the check. The launcher warns when automatic tool checks are off and the worker
+report records the setting. If an unsupported raw-client lifecycle surface such
+as `output` is selected, the report marks it as unavailable rather than hiding
+it. The raw MCP client has no prompt ingress, model-call, handoff, retrieval, or
+final-output lifecycle hook. Its report marks those surfaces as unavailable.
+
+For a registered workload with its attestation key configured, select it under
+Observe → Coverage & assurance → Verified actions → SDK startup hooks. Set
+`AGENTICDOME_CONTROL_PLANE_URL`, `AGENTICDOME_TENANT_ID`,
+`AGENTICDOME_WORKLOAD_UUID` and `AGENTICDOME_ATTESTATION_KEY_PATH`, or run from
+a workload folder already registered with `agenticdome connect`. Startup
+reports send hook and version metadata. Set `AGENTICDOME_EVIDENCE_ENABLED=false`
+to keep those reports local.
+
+For an existing manual MCP Gateway on the same runtime and tenant, use its
+`mcpServerId` as `AGENTICDOME_MCP_SERVER_ID`. An exact call forwarded by that
+Gateway reuses its decision once. You can select the existing manual integration
+for the entire workload with `AGENTICDOME_AUTO_SKIP=mcp-ts`.
+
+Lifecycle evidence is enabled by default for the MCP gateway using the client's existing runtime URL, tenant ID and federated identity or Runtime API key. Custom executable boundaries can use `client.lifecycle.run(context, execute, authorize)`, with a context from `client.lifecycle.createContext(...)`. Upgrade the assigned runtime alongside the SDK. Set `AGENTICDOME_EVIDENCE_ENABLED=false` to opt out. Explicit portal evidence credentials remain supported as a fallback and are not route traffic or enforcement evidence.
 
 The reporter sends bounded metadata and hashes, with `sdk_reported` assurance. It does not send raw arguments or results, and a policy lookup alone is not an execution outcome. The runtime persists accepted records in Redis and relays them to its owning control plane. Delivery failure never changes authorization. Inspect `client.lifecycle.stats()` for failures or dropped records and `await client.lifecycle.flush()` before exiting a short-lived process.
 
@@ -106,8 +214,8 @@ runtime and are separate from the SDK application.
 If you are an **Enterprise Administrator** looking to secure your AI agents or tool-using applications:
 
 1. **Create an account:** Visit the [AgenticDome Management Console, AU Region](https://au.agenticdome.io).
-2. **Retrieve Tenant ID:** Log in and copy your unique workspace or organization identifier from your organization settings.
-3. **Generate API Key:** Navigate to the access-control or API-key section and generate a production API key.
+2. **Connect a workload:** Run `agenticdome connect` once in the workload folder, then set the runtime URL, tenant ID and Runtime API key where the workload starts.
+3. **Use an API key only when needed:** on Kubernetes, Lambda, Cloud Run or Azure, a configured workload federation rule can replace the Runtime API key.
 
 ---
 

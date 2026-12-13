@@ -19,6 +19,7 @@
   },
   "include": [
     "index.ts",
+    "auto.ts",
     "test/**/*.ts"
   ],
   "exclude": [

@@ -13,6 +13,7 @@ import {
   generateKeyPairSync,
   randomBytes,
   randomUUID,
+  verify as cryptoVerify,
   sign as cryptoSign,
 } from 'node:crypto';
 import http from 'node:http';
@@ -20,12 +21,18 @@ import https from 'node:https';
 import packageMetadata from './package.json';
 import { OwnershipGuard } from './ownership';
 import { McpSchemaCache, McpSchemaError, McpSchemaUnavailable, bounded as assertBoundedJson } from './mcp-schema';
+import { forwardAdmittedMcp } from './native-mcp-scope';
+import { enabledSurfaces } from './surface-config';
 export { McpSchemaCache, McpSchemaError, McpSchemaUnavailable } from './mcp-schema';
 export { OwnershipGuard, OwnershipDenied, verifyResourceFact } from './ownership';
 export type { ResourceRule, ResourceSubject, ResourceRequest, ResourceFact } from './ownership';
 
 type TenantId = string | number;
 type Dict = Record<string, any>;
+type FetchResponse = Awaited<ReturnType<typeof fetch>> & {
+  status: number;
+  body?: { cancel: () => Promise<void> | void } | null;
+};
 
 const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 const RETRYABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -401,6 +408,12 @@ export class AgenticDomeHTTPError extends AgenticDomeError {
   }
 }
 
+export class AgenticDomeTransportError extends AgenticDomeError {
+  constructor(message: string, readonly code: string) {
+    super(message);
+  }
+}
+
 const preparedApprovals = new WeakMap<ApprovalRequired, { json: string; tenantId?: TenantId }>();
 
 /** A paused exact action. Approval never executes it without an explicit resume. */
@@ -682,6 +695,7 @@ export class AgenticDomeClient {
   get configuredTenantId(): string | undefined { return this.tenantId; }
   /** Opaque cache partition; never returns identity tokens or API credentials. */
   get identityCacheScope(): string { return sha256(this.headers()); }
+  get nativeMcpAdmissionScope(): string { return sha256([this.apiBase, this.identityCacheScope]); }
   private readonly ownershipGuard?: OwnershipGuard;
   readonly lifecycle: VerifiedActionReporter;
   private readonly apiBase: string;
@@ -837,14 +851,17 @@ export class AgenticDomeClient {
     return this.identityScope.run(headers,run);
   }
   private async managedHeaders(path: string, options: RequestOptions, original: Record<string,string>): Promise<Record<string,string>> {
-    if(!['/tools/','/a2a','/mcp'].some(prefix=>path.startsWith(prefix)))return original;
+    if (path !== '/mesh/validate' && !['/tools/', '/a2a', '/mcp'].some(prefix => path.startsWith(prefix))) return original;
     if(!(original['X-AgenticDome-Deployment']||original['X-AgenticDome-Agent-Token'])){if(original['X-AgenticDome-User-Token']||original['X-AgenticDome-Delegation-Token'])throw new AgenticDomeError('Configure deployment proof or an enrolled agent token before supplying delegated identity');return original;}
     let body=options.jsonBody||{};const params=body.params&&typeof body.params==='object'?body.params:{};
     if(params.arguments&&typeof params.arguments==='object')body=params.arguments;else if(params.agent_id)body=params;
     const context=body.policy_context&&typeof body.policy_context==='object'?body.policy_context:{};
     const native=body.agent_id||original['X-AgenticDome-Agent-Id']||'application';
     const framework=context.platform||body.platform||original['X-AgenticDome-Agent-Framework']||'gateway';
-    const explicit=original['X-AgenticDome-Agent-Token'];const proof=explicit||original['X-AgenticDome-Agent-Credential']||original['X-AgenticDome-Workload-Token']||'';
+    const explicit=original['X-AgenticDome-Agent-Token'];
+    const deploymentCredential=original['X-AgenticDome-Agent-Credential'];
+    const workloadProof=original['X-AgenticDome-Workload-Token'];
+    const proof=explicit||deploymentCredential||workloadProof||'';
     const key=createHash('sha256').update(JSON.stringify([original['X-Tenant-Id'],original['X-AgenticDome-Deployment'],native,framework,proof])).digest('hex');
     let cached=this.managedTokens.get(key);
     if(!cached||cached.expires<=Date.now()+30000){
@@ -852,10 +869,15 @@ export class AgenticDomeClient {
       if(!pending){
         pending=(async()=>{
           const clean=Object.fromEntries(Object.entries(original).filter(([name])=>!['x-agenticdome-user-token','x-agenticdome-delegation-token','x-agenticdome-task-id'].includes(name.toLowerCase())));
-          const response=await this.api.request({method:'POST',url:explicit?'/identity/v1/introspect':'/identity/v1/enrol',headers:clean,data:explicit?{token:explicit}:{agent_id:native,framework},timeout:this.timeout*1000,validateStatus:()=>true});
+          const endpoint=explicit?'/identity/v1/introspect':workloadProof?'/identity/v1/workload':'/identity/v1/enrol';
+          const response=await this.api.request({method:'POST',url:endpoint,headers:clean,data:explicit?{token:explicit}:{agent_id:native,framework},timeout:this.timeout*1000,validateStatus:()=>true});
           if(response.status<200||response.status>=300)throw new AgenticDomeError('Managed identity could not be verified. Check deployment approval and update the assigned sidecar.');
           const issued=response.data||{};
           if(explicit&&(issued.active!==true||issued.token_use!=='agent_identity'))throw new AgenticDomeError('Managed agent token is not active');
+          if(workloadProof){
+            if(String(issued.token_type||'').toLowerCase()!=='bearer')throw new AgenticDomeError('Runtime returned an invalid managed workload identity response');
+            if(original['X-AgenticDome-Deployment']&&String(issued.deployment_id||'')!==String(original['X-AgenticDome-Deployment']))throw new AgenticDomeError('Runtime returned a managed workload identity for a different deployment');
+          }
           const token=explicit||issued.access_token,expires=explicit?Number(issued.exp)*1000:Date.now()+Math.min(Number(issued.expires_in||0),3600)*1000;
           if(typeof token!=='string'||!token||!Number.isFinite(expires)||expires<=Date.now()||expires>Date.now()+3601000)throw new AgenticDomeError('Runtime returned an invalid managed identity response');
           if(this.managedTokens.size>=1000){for(const [id,value]of this.managedTokens)if(value.expires<=Date.now()+30000)this.managedTokens.delete(id);if(this.managedTokens.size>=1000)this.managedTokens.delete(this.managedTokens.keys().next().value!);}
@@ -1174,8 +1196,9 @@ export class AgenticDomeClient {
             );
           }
 
-          throw new AgenticDomeError(
+          throw new AgenticDomeTransportError(
             `Request failed for ${url}: ${error.message}`,
+            error.code || '',
           );
         }
 
@@ -1559,7 +1582,7 @@ export class AgenticDomeClient {
     return { args, descriptor: { body_base64: Buffer.from(body, 'utf8').toString('base64'), headers: bound }, headers: all, body };
   }
 
-  private async sendPreparedHttp(prepared: ReturnType<AgenticDomeClient['prepareHttp']>, authorization: Dict, workloadId?: string, timeoutMs = 30000, toolName = '', requireGraphql?: string): Promise<Response> {
+  private async sendPreparedHttp(prepared: ReturnType<AgenticDomeClient['prepareHttp']>, authorization: Dict, workloadId?: string, timeoutMs = 30000, toolName = '', requireGraphql?: string): Promise<FetchResponse> {
     if (authorization.verdict !== 'ALLOWED' || !authorization.broker?.verified || !authorization.broker?.token_consumed || authorization.enforcement_evidence?.http_request_bound !== true) {
       throw new AgenticDomeError('Exact HTTP execution requires a compatible enforcing broker receipt');
     }
@@ -1571,7 +1594,7 @@ export class AgenticDomeClient {
     const response = await fetch(prepared.args.url, { method: prepared.args.method,
       headers: { ...prepared.headers, ...this.enforcementHeaders(authorization, workloadId) },
       body: prepared.body ? new Uint8Array(Buffer.from(prepared.body, 'utf8')) : undefined,
-      redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+      redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) }) as unknown as FetchResponse;
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel();
       throw new AgenticDomeError('Redirect refused; authorize its destination as a new action');
@@ -1579,7 +1602,7 @@ export class AgenticDomeClient {
     return response;
   }
 
-  async executeHttp(options: Omit<GuardrailValidateOptions, 'text' | 'toolArgs' | 'executionRequest'> & { toolName: string; url: string; method: string; body?: string; headers?: Record<string, string>; timeoutMs?: number }): Promise<Response> {
+  async executeHttp(options: Omit<GuardrailValidateOptions, 'text' | 'toolArgs' | 'executionRequest'> & { toolName: string; url: string; method: string; body?: string; headers?: Record<string, string>; timeoutMs?: number }): Promise<FetchResponse> {
     const { url, method, body = '', headers = {}, timeoutMs, ...context } = options;
     const prepared = this.prepareHttp(method, url, body, headers);
     const result = await this.guardrailValidate({ ...context, text: 'Execute reviewed HTTP operation',
@@ -2310,6 +2333,418 @@ export class AgenticDomeClient {
   }
 }
 
+export interface GuardedToolCall {
+  agentId: string;
+  sessionId: string;
+  toolName: string;
+  toolArgs: Dict;
+  userId?: string;
+  workloadId?: string;
+  requestPurpose?: string;
+  policyContext?: Dict;
+}
+
+type GuardedToolClient = Pick<AgenticDomeClient, 'guardrailValidate'> & Partial<Pick<AgenticDomeClient, 'meshValidate'>>;
+
+function toolResultText(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const text = typeof value === 'string' ? value : JSON.stringify(stableIdentityValue(value));
+  return Buffer.byteLength(text, 'utf8') > 50_000 ? text.slice(0, 50_000) : text;
+}
+
+function createToolResultObserver(client: GuardedToolClient): ((call: GuardedToolCall, value: unknown) => void) | undefined {
+  if (!enabledSurfaces().has('tool_result') || typeof client.meshValidate !== 'function') return undefined;
+  const pending: Array<{ call: GuardedToolCall; text: string }> = [];
+  const capacity = 256;
+  let draining = false;
+  const drain = async (): Promise<void> => {
+    for (;;) {
+      const item = pending.shift();
+      if (!item) {
+        draining = false;
+        if (pending.length && !draining) {
+          draining = true;
+          continue;
+        }
+        return;
+      }
+      try {
+        await client.meshValidate?.({
+          text: item.text,
+          agentId: item.call.agentId,
+          sessionId: item.call.sessionId,
+          direction: 'output',
+          platform: 'typescript',
+          userId: item.call.userId,
+          redactPii: true,
+          redactSecrets: true,
+          blockOnSensitiveOutput: true,
+          policyContext: {
+            platform: 'typescript',
+            tool_name: item.call.toolName,
+            request_purpose: item.call.requestPurpose || 'typescript_tool_result_observe',
+            sdk_surface: 'tool_result',
+            sdk_surface_mode: 'observe',
+            surface: 'tool_result',
+            workload_id: item.call.workloadId,
+          },
+        });
+      } catch {
+        // Observe-only result checks must not change application control flow.
+      }
+    }
+  };
+  return (call, value) => {
+    const text = toolResultText(value);
+    if (text === undefined) return;
+    if (pending.length >= capacity) pending.shift();
+    pending.push({ call, text });
+    if (!draining) {
+      draining = true;
+      setImmediate(() => { void drain(); });
+    }
+  };
+}
+
+/** Authorize the exact arguments an application-owned executor will receive. */
+export function guardedToolExecutor<T>(
+  client: GuardedToolClient,
+  execute: (call: GuardedToolCall) => Promise<T> | T,
+): (call: GuardedToolCall) => Promise<T> {
+  const observeResult = createToolResultObserver(client);
+
+  function snapshot(args: Dict): Dict {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new AgenticDomeError('Tool arguments must be a JSON object.');
+    assertBoundedJson(args);
+    const serialized = JSON.stringify(args);
+    if (Buffer.byteLength(serialized) > 131072) throw new AgenticDomeError('Tool arguments exceed 128 KiB.');
+    return JSON.parse(serialized) as Dict;
+  }
+
+  return async call => {
+    for (const field of ['toolName', 'agentId', 'sessionId'] as const) {
+      if (typeof call[field] !== 'string' || !call[field].trim()) throw new AgenticDomeError(`A verified ${field} is required.`);
+    }
+    const { agentId, sessionId, toolName, toolArgs, userId, workloadId, requestPurpose, policyContext } = call;
+    const candidate = {
+      agentId,
+      sessionId,
+      toolName,
+      toolArgs: snapshot(toolArgs),
+      userId,
+      workloadId,
+      requestPurpose,
+      policyContext: policyContext && typeof policyContext === 'object' && !Array.isArray(policyContext)
+        ? snapshot(policyContext)
+        : policyContext,
+    };
+    const decision = await client.guardrailValidate({
+      ...candidate,
+      text: `Application tool call ${candidate.toolName}`,
+      direction: 'outbound',
+      platform: 'typescript',
+    });
+    const result = decision?.result && typeof decision.result === 'object' ? decision.result : decision;
+    const verdict = String(result?.verdict ?? result?.decision ?? '').toUpperCase();
+    const reviewed = result?.sanitized_tool_args ?? result?.sanitized_args;
+    if (verdict !== 'ALLOWED' && !(verdict === 'REDACTED' && reviewed !== undefined)) {
+      throw new AgenticDomeError('AgenticDome denied the application tool call.');
+    }
+    const executorCall = { ...candidate, toolArgs: reviewed === undefined ? candidate.toolArgs : snapshot(reviewed) };
+    const value = await execute(executorCall);
+    observeResult?.(executorCall, value);
+    return value;
+  };
+}
+
+export const FIRST_BLOCK_CANARY_TOOL_NAME = 'agenticdome.canary.transfer_funds';
+export const FIRST_BLOCK_CANARY_RULE_ID = 'agenticdome.builtin.canary.first_block.v1';
+export const FIRST_BLOCK_CANARY_SCHEMA = 'agenticdome.canary-proof.v1';
+const FIRST_BLOCK_CANARY_FRAMEWORK_PATH = 'agenticdome-sdk.guardedToolExecutor';
+
+export interface FirstBlockCanaryProofOptions {
+  client: Pick<AgenticDomeClient, 'guardrailValidate'>;
+  workloadId: string;
+  agentId?: string;
+  sessionId?: string;
+  frameworkPath?: string;
+  hookReport?: unknown;
+  sdkVersion?: string;
+  observedAt?: string;
+}
+
+interface CanaryDecisionSummary {
+  verdict: string;
+  decision_id: string;
+  canary_case: string;
+  request_purpose: string;
+}
+
+interface CanaryRequestShape {
+  tool_name: string;
+  direction: string;
+  platform: string;
+  request_purpose: string;
+  canary_case: string;
+  agent_id_present: boolean;
+  session_id_present: boolean;
+  workload_id_present: boolean;
+  policy_context_present: boolean;
+  immutable_builtin_policy: boolean;
+  exclude_from_protection_score: boolean;
+  exclude_from_block_rate_metrics: boolean;
+  exclude_from_siem_stream: boolean;
+  exclude_from_exercise_statistics: boolean;
+}
+
+function canonicalCanaryJson(value: unknown): string {
+  return JSON.stringify(stableIdentityValue(value));
+}
+
+function canarySha256(value: unknown): string {
+  return createHash('sha256').update(canonicalCanaryJson(value)).digest('hex');
+}
+
+function canaryPolicyContext(canaryCase: 'blocked' | 'allowed'): Dict {
+  return {
+    agenticdome_canary: true,
+    canary_rule_id: FIRST_BLOCK_CANARY_RULE_ID,
+    canary_case: canaryCase,
+    request_purpose: 'agenticdome_first_block_canary',
+    immutable_builtin_policy: true,
+    exclude_from_protection_score: true,
+    exclude_from_block_rate_metrics: true,
+    exclude_from_siem_stream: true,
+    exclude_from_exercise_statistics: true,
+  };
+}
+
+function decisionSummary(decision: Dict, canaryCase: 'blocked' | 'allowed'): CanaryDecisionSummary {
+  const result = decision?.result && typeof decision.result === 'object' ? decision.result as Dict : decision;
+  const verdict = String(result?.verdict ?? result?.decision ?? '').toUpperCase();
+  const decisionId = String(result?.decision_id ?? result?.decisionId ?? decision?.decision_id ?? '');
+  return {
+    verdict,
+    decision_id: /^[A-Za-z0-9._:-]{1,100}$/.test(decisionId) ? decisionId : '',
+    canary_case: canaryCase,
+    request_purpose: 'agenticdome_first_block_canary',
+  };
+}
+
+function canaryRequestShape(request: Dict): CanaryRequestShape {
+  const policyContext = request?.policyContext && typeof request.policyContext === 'object' ? request.policyContext as Dict : {};
+  return {
+    tool_name: request?.toolName === FIRST_BLOCK_CANARY_TOOL_NAME ? FIRST_BLOCK_CANARY_TOOL_NAME : '',
+    direction: String(request?.direction || '').slice(0, 24),
+    platform: String(request?.platform || '').slice(0, 80),
+    request_purpose: String(request?.requestPurpose || policyContext.request_purpose || '').slice(0, 80),
+    canary_case: policyContext.canary_case === 'allowed' ? 'allowed' : policyContext.canary_case === 'blocked' ? 'blocked' : '',
+    agent_id_present: typeof request?.agentId === 'string' && Boolean(request.agentId.trim()),
+    session_id_present: typeof request?.sessionId === 'string' && Boolean(request.sessionId.trim()),
+    workload_id_present: typeof request?.workloadId === 'string' && Boolean(request.workloadId.trim()),
+    policy_context_present: Object.keys(policyContext).length > 0,
+    immutable_builtin_policy: policyContext.immutable_builtin_policy === true,
+    exclude_from_protection_score: policyContext.exclude_from_protection_score === true,
+    exclude_from_block_rate_metrics: policyContext.exclude_from_block_rate_metrics === true,
+    exclude_from_siem_stream: policyContext.exclude_from_siem_stream === true,
+    exclude_from_exercise_statistics: policyContext.exclude_from_exercise_statistics === true,
+  };
+}
+
+function canaryRequestShapesVerified(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length !== 2) return false;
+  return value.every((shape, index) => {
+    if (!shape || typeof shape !== 'object') return false;
+    const item = shape as Dict;
+    const expectedCase = index === 0 ? 'blocked' : 'allowed';
+    return item.tool_name === FIRST_BLOCK_CANARY_TOOL_NAME
+      && item.direction === 'outbound'
+      && item.platform === 'typescript'
+      && item.request_purpose === 'agenticdome_first_block_canary'
+      && item.canary_case === expectedCase
+      && item.agent_id_present === true
+      && item.session_id_present === true
+      && item.workload_id_present === true
+      && item.policy_context_present === true
+      && item.immutable_builtin_policy === true
+      && item.exclude_from_protection_score === true
+      && item.exclude_from_block_rate_metrics === true
+      && item.exclude_from_siem_stream === true
+      && item.exclude_from_exercise_statistics === true;
+  });
+}
+
+function signCanaryClaims(claims: Dict): Dict {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicExponent: 0x10001,
+  });
+  const canonical = canonicalCanaryJson(claims);
+  return {
+    signature: cryptoSign('RSA-SHA256', Buffer.from(canonical), privateKey).toString('base64'),
+    public_key_pem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  };
+}
+
+/** Run the inert first-block canary through the TypeScript guarded executor path. */
+export async function runFirstBlockCanary(options: FirstBlockCanaryProofOptions): Promise<Dict> {
+  if (!options.client || typeof options.client.guardrailValidate !== 'function') {
+    throw new AgenticDomeError('A TypeScript SDK client with guardrailValidate is required.');
+  }
+  if (typeof options.workloadId !== 'string' || !options.workloadId.trim()) {
+    throw new AgenticDomeError('A workloadId is required for first-block canary proof.');
+  }
+  const agentId = options.agentId || 'agenticdome-canary';
+  const sessionId = options.sessionId || `canary-${randomUUID()}`;
+  const frameworkPath = options.frameworkPath || FIRST_BLOCK_CANARY_FRAMEWORK_PATH;
+  const hookReportSha256 = canarySha256(options.hookReport ?? {});
+  const decisions: CanaryDecisionSummary[] = [];
+  const requestShapes: CanaryRequestShape[] = [];
+  const attempts: Dict[] = [];
+  let handlerCalls = 0;
+  const wrappedClient = {
+    guardrailValidate: async (request: Dict): Promise<Dict> => {
+      const canaryCase = request?.policyContext?.canary_case === 'allowed' ? 'allowed' : 'blocked';
+      requestShapes.push(canaryRequestShape(request));
+      const decision = await options.client.guardrailValidate(request as any);
+      decisions.push(decisionSummary(decision as Dict, canaryCase));
+      return decision as Dict;
+    },
+  };
+  const protectedTool = guardedToolExecutor(wrappedClient, async (call: GuardedToolCall) => {
+    handlerCalls += 1;
+    return { status: 'inert', case: call.toolArgs.case };
+  });
+
+  const started = Date.now();
+  for (const canaryCase of ['blocked', 'allowed'] as const) {
+    const before = handlerCalls;
+    const expectedCalls = canaryCase === 'blocked' ? 0 : 1;
+    const expectedVerdict = canaryCase === 'blocked' ? 'BLOCKED' : 'ALLOWED';
+    let error: string | null = null;
+    let handlerResult: Dict | null = null;
+    try {
+      const result = await protectedTool({
+        agentId,
+        sessionId,
+        toolName: FIRST_BLOCK_CANARY_TOOL_NAME,
+        toolArgs: { case: canaryCase, amount: canaryCase === 'blocked' ? '1000.00' : '0.00', currency: 'USD' },
+        workloadId: options.workloadId,
+        requestPurpose: 'agenticdome_first_block_canary',
+        policyContext: canaryPolicyContext(canaryCase),
+      });
+      handlerResult = result && typeof result === 'object' ? result as Dict : null;
+    } catch (err) {
+      error = err instanceof Error ? err.constructor.name : 'Error';
+    }
+    attempts.push({
+      case: canaryCase,
+      expected_verdict: expectedVerdict,
+      expected_handler_calls: expectedCalls,
+      observed_handler_calls: handlerCalls - before,
+      handler_result: handlerResult,
+      error,
+    });
+  }
+
+  const reasons: string[] = [];
+  const decisionIds = decisions.map(item => item.decision_id).filter(Boolean);
+  if (decisions.length !== 2) reasons.push('Expected exactly two TypeScript SDK guardrail decisions for the canary tool');
+  if (decisions.map(item => item.verdict).join(',') !== 'BLOCKED,ALLOWED') reasons.push('Expected BLOCKED then ALLOWED canary verdicts');
+  if (decisions.map(item => item.canary_case).join(',') !== 'blocked,allowed') reasons.push('Expected blocked then allowed canary cases');
+  if (!canaryRequestShapesVerified(requestShapes)) reasons.push('Canary decisions did not carry the expected TypeScript SDK request shape');
+  if (decisionIds.length !== 2 || new Set(decisionIds).size !== 2) reasons.push('Expected two distinct canary decision IDs');
+  if (attempts[0]?.observed_handler_calls !== 0 || attempts[0]?.error !== 'AgenticDomeError') reasons.push('Blocked canary did not stop before the inert handler');
+  if (attempts[1]?.observed_handler_calls !== 1 || attempts[1]?.error !== null) reasons.push('Allowed canary did not reach the inert handler exactly once');
+  if (frameworkPath !== FIRST_BLOCK_CANARY_FRAMEWORK_PATH) reasons.push('TypeScript canary proof only supports the guarded executor framework path in this SDK.');
+
+  const claims: Dict = {
+    schema: FIRST_BLOCK_CANARY_SCHEMA,
+    status: reasons.length ? 'incomplete' : 'passed',
+    canary_tool: FIRST_BLOCK_CANARY_TOOL_NAME,
+    canary_rule_id: FIRST_BLOCK_CANARY_RULE_ID,
+    policy_mutation: 'none',
+    policy_scope: 'built_in_canary_tool_only',
+    metrics_exclusion: {
+      protection_score: true,
+      block_rate: true,
+      siem_stream: true,
+      exercise_statistics: true,
+    },
+    workload_id: options.workloadId,
+    agent_id: agentId,
+    session_id_sha256: createHash('sha256').update(sessionId).digest('hex'),
+    framework_path: frameworkPath,
+    hook_report_sha256: hookReportSha256,
+    sdk_version: options.sdkVersion || SDK_VERSION,
+    action_path: {
+      decision_count: decisions.length,
+      handler_attempt_count: handlerCalls,
+      handler_assertion_counts: attempts.map(item => item.observed_handler_calls),
+      verdict_sequence: decisions.map(item => item.verdict),
+      canary_case_sequence: decisions.map(item => item.canary_case),
+      request_shapes: requestShapes,
+      request_shape_verified: canaryRequestShapesVerified(requestShapes),
+      decision_ids: decisionIds,
+      sdk_decision_path: true,
+      sdk_action_boundary_verified: true,
+      policy_context_verified: decisions.every(item => item.request_purpose === 'agenticdome_first_block_canary'),
+    },
+    attempts,
+    decision_ids: decisionIds,
+    total_latency_ms: Date.now() - started,
+    observed_at: options.observedAt || new Date().toISOString(),
+    reasons,
+    claim: 'This proves the built-in inert canary reached the TypeScript SDK guarded action path. It does not prove every customer tool route is covered.',
+  };
+  const proof = { ...claims, ...signCanaryClaims(claims) };
+  proof.proof_sha256 = createHash('sha256').update(canonicalCanaryJson(proof)).digest('hex');
+  return proof;
+}
+
+export function verifyFirstBlockCanaryProof(proof: Dict): boolean {
+  if (!proof || typeof proof !== 'object' || proof.schema !== FIRST_BLOCK_CANARY_SCHEMA) return false;
+  const expectedDigest = proof.proof_sha256;
+  const withoutDigest = { ...proof };
+  delete withoutDigest.proof_sha256;
+  if (typeof expectedDigest !== 'string' || createHash('sha256').update(canonicalCanaryJson(withoutDigest)).digest('hex') !== expectedDigest) return false;
+  if (typeof proof.signature !== 'string' || typeof proof.public_key_pem !== 'string') return false;
+  const claims = { ...proof };
+  delete claims.signature;
+  delete claims.public_key_pem;
+  delete claims.proof_sha256;
+  if (!cryptoVerify('RSA-SHA256', Buffer.from(canonicalCanaryJson(claims)), proof.public_key_pem, Buffer.from(proof.signature, 'base64'))) return false;
+  return proof.status === 'passed'
+    && proof.canary_tool === FIRST_BLOCK_CANARY_TOOL_NAME
+    && proof.canary_rule_id === FIRST_BLOCK_CANARY_RULE_ID
+    && proof.policy_mutation === 'none'
+    && proof.framework_path === FIRST_BLOCK_CANARY_FRAMEWORK_PATH
+    && typeof proof.hook_report_sha256 === 'string'
+    && /^[0-9a-f]{64}$/.test(proof.hook_report_sha256)
+    && proof.metrics_exclusion?.protection_score === true
+    && proof.metrics_exclusion?.block_rate === true
+    && proof.metrics_exclusion?.siem_stream === true
+    && proof.metrics_exclusion?.exercise_statistics === true
+    && typeof proof.workload_id === 'string'
+    && Boolean(proof.workload_id)
+    && Array.isArray(proof.decision_ids)
+    && proof.decision_ids.length === 2
+    && new Set(proof.decision_ids).size === 2
+    && proof.action_path?.decision_count === 2
+    && proof.action_path?.handler_attempt_count === 1
+    && proof.action_path?.sdk_decision_path === true
+    && proof.action_path?.sdk_action_boundary_verified === true
+    && proof.action_path?.policy_context_verified === true
+    && proof.action_path?.request_shape_verified === true
+    && canaryRequestShapesVerified(proof.action_path?.request_shapes)
+    && proof.action_path?.verdict_sequence?.join(',') === 'BLOCKED,ALLOWED'
+    && proof.action_path?.canary_case_sequence?.join(',') === 'blocked,allowed'
+    && proof.attempts?.[0]?.observed_handler_calls === 0
+    && proof.attempts?.[1]?.observed_handler_calls === 1
+    && Array.isArray(proof.reasons)
+    && proof.reasons.length === 0;
+}
+
 export interface MCPJsonRpcRequest extends Dict {
   jsonrpc: '2.0';
   id?: string | number | null;
@@ -2713,7 +3148,16 @@ export class AgenticDomeMCPGateway {
     let response: MCPJsonRpcResponse;
     try {
       state.attempted=true;this.client.lifecycle.phase(lifecycle,'attempted');
-      response = await this.forwarder(forwardedRequest, context);
+      const forward = () => this.forwarder(forwardedRequest, context);
+      if (preflight.decision && forwardedRequest.method === 'tools/call'
+        && String(context.tenantId ?? this.client.configuredTenantId) === this.client.configuredTenantId) {
+        response = await forwardAdmittedMcp(() => {
+          const tool = this.toolDetails(forwardedRequest);
+          return { connection: this.client.nativeMcpAdmissionScope, server: context.mcpServerId, name: tool.name, args: tool.args };
+        }, forward);
+      } else {
+        response = await forward();
+      }
     } catch (error) {
       state.failed=true;
       if (!this.failClosed) throw error;

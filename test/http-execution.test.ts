@@ -30,9 +30,14 @@ test('denied and paused HTTP mutations never reach a real local API; approved re
     let pending: ApprovalRequired | undefined;
     try {await client.executeHttp(options);} catch (error) {if (error instanceof ApprovalRequired) pending = error; else throw error;}
     expect(pending).toBeDefined(); expect(received).toEqual([]);
-    await client.resumeApprovedHttp(pending!);
+    const response = await client.resumeApprovedHttp(pending!);
+    await response.body?.cancel();
     expect(received).toEqual(['{"id":"one"}']);
     await expect(client.resumeApprovedHttp(pending!)).rejects.toBeInstanceOf(AgenticDomeError);
     expect(received).toHaveLength(1);
-  } finally { client.close(); await new Promise<void>(resolve => server.close(() => resolve())); }
+  } finally {
+    client.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
