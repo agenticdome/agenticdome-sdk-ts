@@ -1,3 +1,4 @@
+import packageMetadata from './package.json';
 import { randomUUID, sign } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
@@ -63,7 +64,7 @@ function ordered(value: Claim): Claim {
 function metadata(hook: Hook): { [key: string]: Claim } {
   const row = { framework: hook.framework, entry_point: hook.entry_point } as { [key: string]: Claim };
   if (hook.package && /^[A-Za-z0-9@._/-]{1,128}$/.test(hook.package)) row.package = hook.package;
-  if (hook.reason) row.reason = hook.reason;
+  if (hook.reason) row.reason = /^[a-z_]{1,64}$/.test(hook.reason) ? hook.reason : 'surface_unavailable';
   if (hook.version && /^[0-9][0-9A-Za-z.!+_-]{0,63}$/.test(hook.version)) row.version = hook.version;
   if (hook.surface) row.surface = hook.surface;
   return row;
@@ -77,7 +78,7 @@ export async function sendStartupReport(report: StartupReport): Promise<void> {
     const target = connection();
     if (!target) return;
     const claims = {
-      schema: 'agenticdome.startup-hook-report.v1', sdk: 'typescript', tenant_id: target.tenant,
+      schema: 'agenticdome.startup-hook-report.v1', sdk: 'typescript', sdk_version: packageMetadata.version, tenant_id: target.tenant,
       workload_uuid: target.workload, launch_id: report.launch_id, worker_id: randomUUID().replace(/-/g, ''),
       started_at_ms: Math.floor(report.started_at * 1000), observed_at_ms: Math.floor(report.observed_at * 1000),
       hooked: report.hooked.map(metadata), skipped: report.skipped.map(metadata), not_found: report.not_found.map(metadata),

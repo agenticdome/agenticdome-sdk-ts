@@ -236,6 +236,7 @@ test('Node launcher sends signed startup metadata for its registered workload', 
     assert.equal(headers.authorization, undefined);
     assert.equal(claims.workload_uuid, workload);
     assert.equal(claims.sdk, 'typescript');
+    assert.equal(claims.sdk_version, (await import('../package.json', { with: { type: 'json' } })).default.version);
     assert.deepEqual(claims.disabled.map(row => row.surface), ['tool_call', 'tool_result']);
     assert.deepEqual(claims.disabled.map(row => row.package), [
       '@modelcontextprotocol/sdk', '@modelcontextprotocol/sdk',
