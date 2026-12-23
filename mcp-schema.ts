@@ -73,7 +73,7 @@ function schemaSnapshot(schema: Json): { schema: Json; bytes: number; digest: st
   return { schema: owned, bytes: Buffer.byteLength(raw), digest: 'sha256:' + createHash('sha256').update(raw).digest('hex') };
 }
 
-interface Entry { scope: string; name: string; expires: number; bytes: number; digest: string; validate: ValidateFunction }
+interface Entry { scope: string; name: string; expires: number; bytes: number; digest: string; validate: ValidateFunction; output?: ValidateFunction; outputDigest?: string }
 export class McpSchemaCache {
   private entries = new Map<string, Entry>();
   private bytes = 0;
@@ -116,8 +116,15 @@ export class McpSchemaCache {
         const snap = schemaSnapshot(tool.inputSchema), key = this.key(scope, tool.name), old = this.entries.get(key);
         let validate = old?.digest === snap.digest ? old.validate : undefined;
         if (!validate) { const compiler = this.compiler(snap.schema); try { validate = compiler.compile(snap.schema); } finally { compiler.removeSchema(snap.schema); } }
-        prepared.push({ scope, name: tool.name, expires: this.now() + this.ttlMs, bytes: snap.bytes, digest: snap.digest, validate });
-        if (old && old.digest !== snap.digest) changed.push(tool.name);
+        const result = own(tool, 'outputSchema') ? schemaSnapshot(tool.outputSchema) : undefined;
+        let output = result && old?.outputDigest === result.digest ? old.output : undefined;
+        if (result && !output) {
+          const compiler = this.compiler(result.schema);
+          try { output = compiler.compile(result.schema); } finally { compiler.removeSchema(result.schema); }
+        }
+        prepared.push({ scope, name: tool.name, expires: this.now() + this.ttlMs,
+          bytes: snap.bytes + (result?.bytes ?? 0), digest: snap.digest, validate, output, outputDigest: result?.digest });
+        if (old && (old.digest !== snap.digest || old.outputDigest !== result?.digest)) changed.push(tool.name);
       }
     } catch (error) { if (error instanceof McpSchemaError) throw error; throw new McpSchemaError('Invalid or unsupported MCP inputSchema'); }
     if (replaceScope) this.retainNames(scope, names);
@@ -141,6 +148,23 @@ export class McpSchemaCache {
     this.entries.delete(key); this.entries.set(key, entry);
     if (!entry.validate(args)) throw new McpSchemaError('MCP arguments do not satisfy the published inputSchema');
     return entry.digest;
+  }
+  outputCheck(scope: string, name: string): ((envelope: Json) => void) | undefined {
+    if (!this.available(scope, name)) return;
+    const validate = this.entries.get(this.key(scope, name))?.output;
+    if (!validate) return;
+    return (response: Json): void => {
+      if (response.error && typeof response.error === 'object' && !Array.isArray(response.error) && !own(response, 'result')) return;
+      const result = response.result;
+      if (own(response, 'error') || !result || typeof result !== 'object' || Array.isArray(result)
+        || (own(result, 'isError') && typeof result.isError !== 'boolean')) throw new McpSchemaError('Invalid MCP result');
+      if (result.isError === true && !own(result, 'structuredContent')) return;
+      const value = result.structuredContent;
+      bounded(value);
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+        || Buffer.byteLength(JSON.stringify(value)) > 131072 || !validate(value))
+        throw new McpSchemaError('MCP structuredContent does not satisfy outputSchema');
+    };
   }
   retainNames(scope: string, names: Set<string>): void { for (const [key, entry] of this.entries) if (entry.scope === scope && !names.has(entry.name)) this.remove(key); }
   invalidate(scope?: string): void { for (const [key, entry] of this.entries) if (scope === undefined || entry.scope === scope) this.remove(key); }

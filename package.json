@@ -1,6 +1,6 @@
 {
   "name": "agenticdome-sdk",
-  "version": "0.6.18",
+  "version": "0.6.19",
   "description": "Official TypeScript SDK for the AgenticDome action firewall, runtime guardrails, tool authorization, trust, A2A, and MCP APIs",
   "author": "AgenticDome",
   "license": "Apache-2.0",
@@ -60,7 +60,7 @@
   },
   "dependencies": {
     "ajv": "8.20.0",
-    "axios": "^1.20.0",
+    "axios": "^1.23.0",
     "re2js": "2.9.1"
   },
   "devDependencies": {

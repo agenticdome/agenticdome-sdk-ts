@@ -3140,6 +3140,8 @@ export class AgenticDomeMCPGateway {
     }
     if (preflight.blocked) {this.client.lifecycle.phase(lifecycle,'authorised','blocked');return preflight.blocked;}
     const forwardedRequest = preflight.request ?? request;
+    const checkOutput = forwardedRequest.method === 'tools/call'
+      ? this.mcpSchemas.outputCheck(this.schemaScope(context), String(forwardedRequest.params?.name)) : undefined;
     lifecycle=this.client.lifecycle.withArguments(lifecycle,request.method==='tools/call'?forwardedRequest.params?.arguments:forwardedRequest.params);
     state.context=lifecycle;
     if(preflight.decision)this.client.lifecycle.phase(lifecycle,'authorised','allowed');
@@ -3182,6 +3184,8 @@ export class AgenticDomeMCPGateway {
       return this.error(request, 'MCP response ID does not match the request');
     }
 
+    try { checkOutput?.(response); }
+    catch { return this.error(request, 'MCP response failed outputSchema validation', { stage: 'output_schema' }); }
     if (request.method === 'tools/list' && preflight.decision) {
       response = this.filterTools(response, preflight.decision);
     }
@@ -3246,6 +3250,16 @@ export class AgenticDomeMCPGateway {
           return this.error(request, 'REDACTED output changed the JSON-RPC request ID', { verdict, stage: 'output' });
         }
         const safeResponse = { ...response, ...(parsed as Dict) };
+        try {
+          if (checkOutput && (safeResponse.result as Dict)?.isError !== (response.result as Dict)?.isError)
+            throw new McpSchemaError('Changed MCP error status');
+          checkOutput?.(safeResponse);
+          if (request.method === 'tools/list') {
+            const contracts = (r: MCPJsonRpcResponse) => JSON.stringify((r.result as Dict)?.tools?.map((tool: Dict) =>
+              [tool.name, tool.inputSchema, tool.outputSchema]));
+            if (contracts(safeResponse) !== contracts(response)) throw new McpSchemaError('Changed tool definition');
+          }
+        } catch { return this.error(request, 'MCP response changed schema or failed validation', { stage: 'output_schema' }); }
         this.rememberSchemas(request, safeResponse, context);
         return safeResponse;
       }
