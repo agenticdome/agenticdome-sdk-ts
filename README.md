@@ -1,5 +1,16 @@
 # AgenticDome SDK
 
+## Short-lived identity for SDK actions
+
+Upgrade the assigned sidecar first. In Connect → SDK open **SDK identity compatibility**. In Identify → Deployments → Edit deployment disable automatic agent enrolment and approve every required agent ID and framework. Enable **Allow SDK actions without a Runtime API key** only for deployments that need it. For workload federation also enable **Allow workload token exchange**. Wait for signed runtime confirmation. Existing guardrail-only grants stay limited.
+
+Set AGENTICDOME_API_BASE to the assigned HTTPS runtime, AGENTICDOME_TENANT_ID, AGENTICDOME_IDENTITY_DEPLOYMENT, AGENTICDOME_AGENT_ID and AGENTICDOME_AGENT_FRAMEWORK. For managed credentials use AGENTICDOME_AGENT_CREDENTIAL_FILE pointing to your private mount. With no API key the runtime exchanges this proof at /identity/v1/sdk. With a Runtime API key the client uses /identity/v1/enrol and continues to send the key with requests. For federation supply fresh platform proof to /identity/v1/workload without any API key. A projected token must be renewable. A failed exchange stops the request. Never catch a refusal and replay it with a key.
+
+The SDK substitutes a cached agent token for the deployment proof on supported tool checks, A2A, MCP, execution, native Gateway guard, content review, runtime evidence and delegation requests. Gateway access still requires the correct Gateway principal and route. Configure a separate user issuer and client for human delegation. Keep user tokens request-scoped. Protect the matching workload signing key at AGENTICDOME_ATTESTATION_KEY_PATH and set AGENTICDOME_WORKLOAD_UUID for registered actions. Verify an allow and a deny for each caller after deployment. Confirm the evidence includes the expected registration and environment. A receipt submitted by the SDK remains SDK-reported.
+
+Use client.withIdentity({userToken}, callback) for one asynchronous operation. For a receiving specialist use client.withIdentity({delegationToken, taskId}, callback). For projected proof use AGENTICDOME_WORKLOAD_TOKEN_FILE or pass workloadIdentity with deploymentId, agentId, framework and an asynchronous proof callback returning {token} or {awsStsProof}. The callback must obtain a fresh, valid platform proof for each refresh. Use a separate client per caller and omit competing credentials. The TypeScript client does not fetch cloud metadata automatically.
+
+
 SDK 0.6.15 adds exact-action approval resumption. A scoped transfer may raise
 `ApprovalRequired`; preserve that object, review its `approvalUrl`, and resume
 after approval using the original prepared action:

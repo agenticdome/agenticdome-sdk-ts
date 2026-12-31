@@ -79,3 +79,45 @@ describe('optional managed agent identity',()=>{
   try{const [first,second]=await Promise.all([task('first-delegation','case-1'),task('second-delegation','case-2')]);expect(first['X-AgenticDome-Delegation-Token']).toBe('first-delegation');expect(second['X-AgenticDome-Task-Id']).toBe('case-2');expect((client as any).headers()['X-AgenticDome-Delegation-Token']).toBeUndefined();}finally{client.close();}
  });
 });
+
+describe('scoped action transport',()=>{
+ const original={...process.env};
+ afterEach(()=>{process.env={...original};});
+ test.each(['credential','projected','aws'])('%s authenticates the action client once and never relays the proof',async mode=>{
+  for(const name of Object.keys(process.env))if(name.startsWith('AGENTICDOME_')||name==='SERVICE_SECRET')delete process.env[name];
+  const managed=mode==='credential';
+  if(managed)Object.assign(process.env,{AGENTICDOME_IDENTITY_DEPLOYMENT:'d',AGENTICDOME_AGENT_CREDENTIAL:'fixture'});
+  const client=new AgenticDomeClient('https://runtime.example.test',{tenantId:'tenant-a',
+    workloadIdentity:managed?undefined:{deploymentId:'d',agentId:'support',framework:'langgraph',
+    proof:async()=>mode==='aws'?{awsStsProof:{fixture:true}}:{token:'fixture'}}});
+  const send=jest.fn().mockImplementation(async request=>({status:200,headers:{'x-agenticdome-identity':'verified'},
+    data:['/identity/v1/sdk','/identity/v1/workload'].includes(request.url)?
+    {access_token:'agent',expires_in:300,token_type:'Bearer',deployment_id:'d'}:{verdict:'ALLOWED'}}));
+  (client as any).api.request=send;
+  const invoke=(p:string,id='support')=>(client as any).request('POST',p,{jsonBody:{agent_id:id,platform:'langgraph'}});
+  try{
+   await client.withIdentity({userToken:'human'},()=>invoke('/tools/guardrail/validate'));
+   for (const path of ['/a2a','/mcp','/gateway/v1/guard','/tools/execution/authorize','/mesh/content/inspect',
+      '/mesh/evidence/events','/mesh/evidence/outcomes','/identity/v1/delegate','/mesh/validate'])await invoke(path);
+   expect(send.mock.calls).toHaveLength(11);
+   const start=send.mock.calls[0][0];
+   expect(start.url).toBe(managed?'/identity/v1/sdk':'/identity/v1/workload');
+   if(mode==='aws')expect(JSON.parse(start.data.aws_sts_proof)).toEqual({fixture:true});
+   else expect(start.headers[managed?'X-AgenticDome-Agent-Credential':'X-AgenticDome-Workload-Token']).toBe('fixture');
+   expect(start.headers['X-AgenticDome-User-Token']).toBeUndefined();
+   expect(send.mock.calls[1][0].headers['X-AgenticDome-User-Token']).toBe('human');
+   for(const [req] of send.mock.calls.slice(1)){
+     expect(req.headers['X-AgenticDome-Agent-Token']).toBe('agent');
+     expect(req.headers['X-API-Key']).toBeUndefined();
+     expect(JSON.stringify(req.headers)).not.toContain('fixture');
+     expect(req.maxRedirects).toBe(0);
+   }
+   if(!managed)await expect(invoke('/mcp','unknown')).rejects.toThrow();
+   else {
+     delete process.env.AGENTICDOME_AGENT_CREDENTIAL;
+     await expect(invoke('/mcp')).rejects.toThrow();
+   }
+   expect(send.mock.calls).toHaveLength(11);
+  }finally{client.close();}
+ });
+});

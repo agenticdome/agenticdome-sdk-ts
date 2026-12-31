@@ -78,7 +78,7 @@ export class VerifiedActionReporter {
     const apiKey = String(options.apiKey || process.env.AGENTICDOME_API_KEY || '');
     if (!this.runtimeMode && this.tenantId) {
       this.client = axios.create({ baseURL: portal, timeout: Math.max(1000, Math.min(Number(options.timeoutMs || 5000), 30000)), headers: { Authorization: `Bearer ${evidenceToken}`, 'Content-Type': 'application/json', Accept: 'application/json' } });
-    } else if (/^https?:\/\//.test(runtimeBase) && apiKey && this.tenantId) {
+    } else if (/^https?:\/\//.test(runtimeBase) && (apiKey || options.sender) && this.tenantId) {
       this.sender = options.sender;
       if (!this.sender)this.client = axios.create({baseURL: runtimeBase,timeout: options.timeoutMs || 5000,
         headers:{'X-API-Key':apiKey,'X-Tenant-Id':this.tenantId,'Content-Type':'application/json'}});
@@ -457,6 +457,9 @@ export interface ToolProvenance {
 }
 
 export interface AgenticDomeClientOptions {
+  /** Fresh proof for exactly one approved caller. Invoked only on exchange or refresh. */
+  workloadIdentity?: { deploymentId: string; agentId: string; framework: string;
+    proof: () => Promise<{token: string} | {awsStsProof: Record<string, unknown>}> };
   ownershipGuard?: OwnershipGuard;
   apiKey?: string;
   tenantId?: TenantId;
@@ -699,6 +702,7 @@ export class AgenticDomeClient {
   private readonly ownershipGuard?: OwnershipGuard;
   readonly lifecycle: VerifiedActionReporter;
   private readonly apiBase: string;
+  private readonly workloadIdentity?: AgenticDomeClientOptions["workloadIdentity"];
   private readonly apiKey: string;
   private readonly tenantId?: string;
   private readonly bearerToken?: string;
@@ -723,6 +727,14 @@ export class AgenticDomeClient {
     this.bearerToken =
       options.bearerToken || process.env.AGENTICDOME_BEARER_TOKEN;
     this.serviceToken = options.serviceToken || process.env.AGENTICDOME_SERVICE_TOKEN || process.env.SERVICE_SECRET;
+    if (options.workloadIdentity) {
+      const w = options.workloadIdentity;
+      if (!this.apiBase.startsWith("https://") || !this.tenantId || this.apiKey || this.bearerToken || this.serviceToken ||
+          !w.agentId || !w.framework || !w.deploymentId || typeof w.proof !== "function")
+        throw new AgenticDomeError("Workload identity requires a bound caller, HTTPS and no other credentials");
+      this.workloadIdentity = Object.freeze({...w});
+      this.identityRequired = true;
+    }
     this.timeout = options.timeout ?? 20;
     this.userAgent = options.userAgent ?? ("agenticdome-sdk/" + SDK_VERSION);
     this.maxRetries = options.maxRetries ?? 3;
@@ -838,6 +850,8 @@ export class AgenticDomeClient {
     return this.request('POST','/identity/v1/token',{jsonBody:{grant_type:'urn:ietf:params:oauth:grant-type:token-exchange',subject_token:subjectToken,subject_token_type:'urn:ietf:params:oauth:token-type:access_token',audience,task_id:taskId,scope}});
   }
 
+  private identityRequired = ["IDENTITY_DEPLOYMENT","AGENT_CREDENTIAL","AGENT_TOKEN","WORKLOAD_TOKEN"].some(
+    name => Boolean(process.env["AGENTICDOME_"+name] || process.env["AGENTICDOME_"+name+"_FILE"]));
   private managedTokens = new Map<string,{token:string;expires:number}>();
   private managedPending = new Map<string,Promise<{token:string;expires:number}>>();
   private identityScope=new AsyncLocalStorage<Record<string,string|null>>();
@@ -851,16 +865,51 @@ export class AgenticDomeClient {
     return this.identityScope.run(headers,run);
   }
   private async managedHeaders(path: string, options: RequestOptions, original: Record<string,string>): Promise<Record<string,string>> {
-    if (path !== '/mesh/validate' && !['/tools/', '/a2a', '/mcp'].some(prefix => path.startsWith(prefix))) return original;
+    const identity = (field:string) => original["X-AgenticDome-"+field];
+    const metadata = ["/mesh/content/inspect", "/mesh/evidence/events", "/mesh/evidence/outcomes"].includes(path);
+    const bound = this.workloadIdentity;
+    if (bound) {
+      if (["Agent-Token","Agent-Credential","Workload-Token"].some(identity) ||
+          (identity("Deployment") && identity("Deployment") !== bound.deploymentId) ||
+          (identity("Agent-Id") && identity("Agent-Id") !== bound.agentId) ||
+          (identity("Agent-Framework") && identity("Agent-Framework") !== bound.framework) ||
+          (!metadata && !["/identity/v1/delegate","/identity/v1/token","/gateway/v1/guard","/gateway/v1/guard/ready",
+          "/a2a","/a2a/decision/verify","/mcp","/mesh/validate","/tools/guardrail/validate","/tools/execution/authorize",
+          "/tools/execution/resolve","/tools/execution/policy","/tools/surface-policy"].includes(path) && !/^\/tools\/approvals\/[a-f0-9-]{36}\/grant$/.test(path)))
+        throw new AgenticDomeError("Unsupported workload identity endpoint or caller");
+      original["X-AgenticDome-Deployment"] = bound.deploymentId;
+      original["X-AgenticDome-Agent-Id"] = bound.agentId;
+      original["X-AgenticDome-Agent-Framework"] = bound.framework;
+    }
+    if (path === "/identity/v1/enrol")
+      return Object.fromEntries(Object.entries(original).filter(([key])=>!/^X-AgenticDome-(User-Token|Delegation-Token|Task-Id)$/i.test(key)));
+    if (!metadata && !["/identity/v1/delegate","/identity/v1/token","/gateway/v1/guard","/gateway/v1/guard/ready",
+        "/a2a","/a2a/decision/verify","/mcp","/mesh/validate"].includes(path) && !path.startsWith("/tools/"))
+      return Object.fromEntries(Object.entries(original).filter(([key])=>!/^X-AgenticDome-/i.test(key)));
+    if (identity("Agent-Credential") && identity("Workload-Token"))
+      throw new AgenticDomeError("Choose one deployment proof");
+    if (this.identityRequired || ["Deployment","Agent-Token","Agent-Credential","Workload-Token"].some(identity)) {
+      this.identityRequired=true;
+      if (!this.tenantId || original["X-Tenant-Id"] !== this.tenantId) throw new AgenticDomeError("Different managed tenant");
+      if (!bound && !identity("Agent-Token") && !(identity("Deployment") && (identity("Agent-Credential") || identity("Workload-Token"))))
+        throw new AgenticDomeError("Managed deployment proof is missing");
+      if (identity("Workload-Token") && this.apiKey) throw new AgenticDomeError("Workload exchange cannot use an API key");
+    }
     if(!(original['X-AgenticDome-Deployment']||original['X-AgenticDome-Agent-Token'])){if(original['X-AgenticDome-User-Token']||original['X-AgenticDome-Delegation-Token'])throw new AgenticDomeError('Configure deployment proof or an enrolled agent token before supplying delegated identity');return original;}
     let body=options.jsonBody||{};const params=body.params&&typeof body.params==='object'?body.params:{};
     if(params.arguments&&typeof params.arguments==='object')body=params.arguments;else if(params.agent_id)body=params;
+    if (body.method==="message/send" && params.input) body=params.input;
+    if (metadata && !body.agent_id && !identity("Agent-Id") && !identity("Agent-Token"))
+      throw new AgenticDomeError("Set AGENTICDOME_AGENT_ID for requests without a caller");
     const context=body.policy_context&&typeof body.policy_context==='object'?body.policy_context:{};
     const native=body.agent_id||original['X-AgenticDome-Agent-Id']||'application';
     const framework=context.platform||body.platform||original['X-AgenticDome-Agent-Framework']||'gateway';
+    if (bound && (bound.agentId!==native || bound.framework!==framework))
+      throw new AgenticDomeError("Use a separate workload client for this caller");
     const explicit=original['X-AgenticDome-Agent-Token'];
     const deploymentCredential=original['X-AgenticDome-Agent-Credential'];
-    const workloadProof=original['X-AgenticDome-Workload-Token'];
+    const workloadProof=original['X-AgenticDome-Workload-Token'] || (bound ? 'provider' : '');
+    if (explicit && !this.apiKey) return original;
     const proof=explicit||deploymentCredential||workloadProof||'';
     const key=createHash('sha256').update(JSON.stringify([original['X-Tenant-Id'],original['X-AgenticDome-Deployment'],native,framework,proof])).digest('hex');
     let cached=this.managedTokens.get(key);
@@ -869,12 +918,22 @@ export class AgenticDomeClient {
       if(!pending){
         pending=(async()=>{
           const clean=Object.fromEntries(Object.entries(original).filter(([name])=>!['x-agenticdome-user-token','x-agenticdome-delegation-token','x-agenticdome-task-id'].includes(name.toLowerCase())));
-          const endpoint=explicit?'/identity/v1/introspect':workloadProof?'/identity/v1/workload':'/identity/v1/enrol';
-          const response=await this.api.request({method:'POST',url:endpoint,headers:clean,data:explicit?{token:explicit}:{agent_id:native,framework},timeout:this.timeout*1000,validateStatus:()=>true});
+          const endpoint=explicit?'/identity/v1/introspect':workloadProof?'/identity/v1/workload':this.apiKey?'/identity/v1/enrol':'/identity/v1/sdk';
+          const data:Dict=explicit?{token:explicit}:{agent_id:native,framework};
+          if (bound) {
+            const result=await bound.proof();
+            if ("token" in result && !("awsStsProof" in result) && typeof result.token==="string" &&
+                result.token.trim() && !/[\x00-\x1f\x7f]/.test(result.token) && result.token.length<=16384)
+              clean["X-AgenticDome-Workload-Token"]=result.token;
+            else if ("awsStsProof" in result && !("token" in result) && result.awsStsProof)
+              data.aws_sts_proof=JSON.stringify(result.awsStsProof);
+            else throw new AgenticDomeError("A fresh workload proof is required");
+          }
+          const response=await this.api.request({method:'POST',url:endpoint,headers:clean,maxRedirects:0,data,timeout:this.timeout*1000,validateStatus:()=>true});
           if(response.status<200||response.status>=300)throw new AgenticDomeError('Managed identity could not be verified. Check deployment approval and update the assigned sidecar.');
           const issued=response.data||{};
           if(explicit&&(issued.active!==true||issued.token_use!=='agent_identity'))throw new AgenticDomeError('Managed agent token is not active');
-          if(workloadProof){
+          if(workloadProof || (!this.apiKey && !explicit)){
             if(String(issued.token_type||'').toLowerCase()!=='bearer')throw new AgenticDomeError('Runtime returned an invalid managed workload identity response');
             if(original['X-AgenticDome-Deployment']&&String(issued.deployment_id||'')!==String(original['X-AgenticDome-Deployment']))throw new AgenticDomeError('Runtime returned a managed workload identity for a different deployment');
           }
@@ -1116,6 +1175,24 @@ export class AgenticDomeClient {
     );
   }
 
+  // Bind the exact UTF-8 body so JSON number formatting differences cannot change the signature.
+  private registration(path:string, body:Dict|undefined, headers:Record<string,string>): string|undefined {
+    const keyFile=process.env.AGENTICDOME_ATTESTATION_KEY_PATH;
+    if(!keyFile || !body || !["/tools/guardrail/validate","/tools/execution/authorize","/tools/execution/resolve",
+        "/a2a","/mcp","/mesh/validate","/mesh/content/inspect","/mesh/evidence/events","/mesh/evidence/outcomes"].includes(path))return;
+    const action=body.params?.arguments ?? body.params?.input ?? body;
+    const id=String(process.env.AGENTICDOME_WORKLOAD_UUID || action.workload_uuid || "").toLowerCase();
+    const tenant=headers["X-Tenant-Id"];
+    if(!id || !tenant || (action.workload_uuid && action.workload_uuid!==id) ||
+        (process.env.AGENTICDOME_TENANT_ID && process.env.AGENTICDOME_TENANT_ID!==tenant))
+      throw new AgenticDomeError("Check registered workload and tenant");
+    const wire=JSON.stringify(body), stamp=String(Math.floor(Date.now()/1000)), nonce=randomBytes(16).toString("hex");
+    const claims=["agenticdome.decision.v1",tenant,path,id,"wire",stamp,nonce,createHash("sha256").update(wire).digest("hex")];
+    const signature=cryptoSign("RSA-SHA256",Buffer.from(JSON.stringify(claims)),readFileSync(keyFile)).toString("base64");
+    headers["X-AgenticDome-Registration"]=[id,"wire",stamp,nonce,signature].join(".");
+    return wire;
+  }
+
   private async request(
     method: Method,
     path: string,
@@ -1130,17 +1207,20 @@ export class AgenticDomeClient {
       extraHeaders: options.extraHeaders,
     }));
 
+    if(path==="/identity/v1/enrol" && !this.apiKey) path="/identity/v1/sdk";
+    const managed=Boolean(headers["X-AgenticDome-Agent-Token"]);
+    const wire=this.registration(path,options.jsonBody,headers);
     const config: AxiosRequestConfig = {
       method,
       url: path,
       headers,
-      data: options.jsonBody,
+      data: wire ?? options.jsonBody,
       timeout: (options.timeout ?? this.timeout) * 1000,
       validateStatus: () => true,
-      ...(options.allowRedirects === false ? { maxRedirects: 0 } : {}),
+      ...(options.allowRedirects === false || managed || wire || path.startsWith("/identity/") ? { maxRedirects: 0 } : {}),
     };
 
-    const attempts = this.maxRetries + 1;
+    const attempts = wire || managed || path.startsWith('/identity/') ? 1 : this.maxRetries + 1;
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -1149,6 +1229,11 @@ export class AgenticDomeClient {
         if (options.allowRedirects === false && response.status >= 300 && response.status < 400) throw new AgenticDomeHTTPError(response.status, 'Gateway redirects are not allowed', '');
 
         if (response.status >= 200 && response.status < 300) {
+          if (managed && (path==="/mesh/validate" || path==="/mesh/content/inspect" || path.startsWith("/mesh/evidence/")) &&
+              response.headers?.["x-agenticdome-identity"]!=="verified")
+            throw new AgenticDomeError("Runtime did not verify the managed identity");
+          if (wire && response.headers?.["x-agenticdome-registration"]!=="verified")
+            throw new AgenticDomeError("Runtime did not verify the workload registration");
           if (
             response.data == null ||
             response.data === '' ||
